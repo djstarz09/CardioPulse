@@ -1,0 +1,11 @@
+
+api/
+notebooks/
+.venv/
+.venv312/
+__pycache__/
+*.joblib
+*.pkl
+*.pickle
+requirements.txt
+requirements-python312.txt

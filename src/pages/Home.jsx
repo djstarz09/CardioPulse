@@ -16,7 +16,7 @@ export default function Home() {
     <section className="hero">
       <div className="hero-copy">
         <span className="eyebrow">Heart health assessment</span>
-        <h1>Explore what a <span className="accent-blue">heart-health model</span> can <span>tell you</span></h1>
+        <h1>See how a <span className="accent-blue">heart health model</span> reads health data</h1>
         <p>CardioPulse demonstrates how health data from the UCI Heart Disease dataset moves through a machine-learning classification workflow.</p>
         <div className="hero-actions"><Link className="button button-primary" to="/assessment">Start assessment <ArrowRight size={17}/></Link><Link className="button button-secondary" to="/library">Read the health library</Link></div>
         <p className="small-note">For personal health concerns, speak with a qualified healthcare professional.</p>

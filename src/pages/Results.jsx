@@ -249,13 +249,6 @@ function makePdf(result, guidance) {
         21
       );
 
-      doc.text(
-        "EDUCATIONAL REPORT",
-        pageWidth - margin,
-        14,
-        { align: "right" }
-      );
-
       // Footer
       setDrawColor(COLORS.border);
       doc.setLineWidth(0.3);
@@ -266,7 +259,7 @@ function makePdf(result, guidance) {
       setTextColor(COLORS.muted);
 
       doc.text(
-        "CardioPulse | Educational information only - not a medical diagnosis",
+        "CardioPulse - Awareness report",
         margin,
         289
       );

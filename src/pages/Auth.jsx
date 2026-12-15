@@ -47,7 +47,7 @@ export default function Auth({ mode }) {
   }
 
   return (
-    <main className="auth-page">
+    <section className="auth-page">
       <div className="auth-container">
         <div className="page-heading auth-heading">
           <span className="eyebrow">CardioPulse account</span>
@@ -114,6 +114,6 @@ export default function Auth({ mode }) {
           </p>
         </form>
       </div>
-    </main>
+    </section>
   );
 }

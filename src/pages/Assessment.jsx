@@ -4,11 +4,6 @@ import { useNavigate } from "react-router-dom";
 import { Activity } from "lucide-react";
 import { supabase, supabaseConfigured } from "../lib/supabase";
 
-const API_URL = (
-  import.meta.env.VITE_API_URL ||
-  "http://localhost:8000/api"
-).replace(/\/+$/, "");
-
 const fields = [
   ["age", "Age (years)", "number", 29, 1, 110],
   ["sex", "Sex code (1 = male, 0 = female)", "number", 1, 0, 1],
@@ -25,87 +20,64 @@ const fields = [
   ["thal", "Thalassemia code (3, 6 or 7)", "number", 3, 3, 7]
 ];
 
+const API_BASE_URL = import.meta.env.VITE_API_URL?.replace(/\/+$/, "");
+
 export default function Assessment({ session }) {
   const navigate = useNavigate();
 
   const [values, setValues] = useState(
-    Object.fromEntries(
-      fields.map(([key, , , value]) => [key, String(value)])
-    )
+    Object.fromEntries(fields.map(([key, , , value]) => [key, String(value)]))
   );
-
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [symptoms, setSymptoms] = useState("");
 
   async function submit(event) {
     event.preventDefault();
-
-    if (busy) return;
-
     setBusy(true);
     setError("");
 
     try {
-      if (!API_URL) {
-        throw new Error("Prediction API URL is not configured.");
+      if (!API_BASE_URL) {
+        throw new Error("API URL is missing. Check VITE_API_URL in Vercel settings.");
       }
 
       const payload = Object.fromEntries(
-        Object.entries(values).map(([key, value]) => [
-          key,
-          Number(value)
-        ])
+        Object.entries(values).map(([key, value]) => [key, Number(value)])
       );
 
-      if (Object.values(payload).some(value => !Number.isFinite(value))) {
-        throw new Error("Please enter valid numbers in all assessment fields.");
-      }
-
       if (![3, 6, 7].includes(payload.thal)) {
-        throw new Error(
-          "Thal code must be 3, 6 or 7, matching the training dataset."
-        );
+        throw new Error("Thal code must be 3, 6 or 7.");
       }
 
-      // Send prediction directly to the Render backend.
-      const response = await fetch(`${API_URL}/predict`, {
+      const response = await fetch(`${API_BASE_URL}/predict`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Accept": "application/json"
+          Accept: "application/json"
         },
         body: JSON.stringify(payload)
       });
 
-      // Read the body once, then safely parse it.
       const responseText = await response.text();
 
-      let data = null;
-
-      if (responseText) {
-        try {
-          data = JSON.parse(responseText);
-        } catch {
-          throw new Error(
-            `The prediction server returned an invalid response (HTTP ${response.status}).`
-          );
-        }
+      let data;
+      try {
+        data = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        throw new Error(
+          `The prediction server returned an invalid response (HTTP ${response.status}).`
+        );
       }
 
       if (!response.ok) {
         throw new Error(
-          data?.detail ||
-          data?.message ||
-          `Prediction failed with HTTP ${response.status}.`
+          data?.detail || data?.message || `Prediction failed (HTTP ${response.status}).`
         );
       }
 
-      if (!data || ![0, 1].includes(data.prediction) ||
-          typeof data.probability !== "number") {
-        throw new Error(
-          "The prediction server returned incomplete prediction data."
-        );
+      if (!data || typeof data.prediction !== "number") {
+        throw new Error("The prediction server did not return a valid prediction.");
       }
 
       const result = {
@@ -115,41 +87,32 @@ export default function Assessment({ session }) {
         created_at: new Date().toISOString()
       };
 
-      // Preserve the result for the Results page.
+      // Save before navigating to the Results page.
       sessionStorage.setItem(
         "cardiopulse-latest-result",
         JSON.stringify(result)
       );
 
-      // Save assessment history for authenticated users.
-      if (session?.user?.id && supabaseConfigured) {
+      if (session && supabaseConfigured) {
         const { error: dbError } = await supabase
           .from("assessments")
           .insert({
             user_id: session.user.id,
-            inputs: {
-              ...payload,
-              symptoms: symptoms.trim()
-            },
+            inputs: { ...payload, symptoms: symptoms.trim() },
             prediction: data.prediction,
             probability: data.probability,
             model_name: data.model_name
           });
 
         if (dbError) {
-          console.error("Assessment history save failed:", dbError);
+          console.warn("History save failed:", dbError.message);
         }
       }
 
       navigate("/results");
-
-    } catch (err) {
-      console.error("Assessment prediction error:", err);
-
-      setError(
-        err.message ||
-        "Unable to generate your result. Please try again."
-      );
+    } catch (error) {
+      console.error("Assessment error:", error);
+      setError(error.message || "Unable to complete the assessment.");
     } finally {
       setBusy(false);
     }
@@ -159,12 +122,9 @@ export default function Assessment({ session }) {
     <div className="page narrow">
       <div className="page-heading">
         <span className="eyebrow">
-          <Activity size={15} />
-          Educational assessment
+          <Activity size={15} /> Educational assessment
         </span>
-
         <h1>Heart health assessment</h1>
-
         <p>
           Enter values in the same format as the historical UCI training dataset.
         </p>
@@ -175,7 +135,6 @@ export default function Assessment({ session }) {
           {fields.map(([key, label, type, initial, min, max]) => (
             <label className="field" key={key}>
               <span>{label}</span>
-
               <input
                 required
                 type={type}
@@ -183,11 +142,8 @@ export default function Assessment({ session }) {
                 max={max}
                 step="any"
                 value={values[key]}
-                onChange={event =>
-                  setValues({
-                    ...values,
-                    [key]: event.target.value
-                  })
+                onChange={(event) =>
+                  setValues({ ...values, [key]: event.target.value })
                 }
               />
             </label>
@@ -196,26 +152,17 @@ export default function Assessment({ session }) {
 
         <label className="field symptoms-field">
           <span>Symptoms you are currently experiencing (optional)</span>
-
           <textarea
             rows="4"
             value={symptoms}
-            onChange={event => setSymptoms(event.target.value)}
+            onChange={(event) => setSymptoms(event.target.value)}
             placeholder="For example: chest discomfort, shortness of breath, unusual fatigue or dizziness. If symptoms are severe or sudden, seek medical help now rather than waiting for this assessment."
           />
         </label>
 
-        {error && (
-          <p className="error-text" role="alert">
-            {error}
-          </p>
-        )}
+        {error && <p className="error-text">{error}</p>}
 
-        <button
-          className="button button-primary full"
-          type="submit"
-          disabled={busy}
-        >
+        <button className="button button-primary full" disabled={busy}>
           {busy ? "Analyzing…" : "Generate educational result"}
         </button>
       </form>

@@ -1,0 +1,16 @@
+# PulsePath runtime dependencies
+# Use CPython 3.12. The checked-in model was serialized with scikit-learn 1.9.1.
+fastapi==0.117.1
+uvicorn[standard]>=0.35,<1.0
+pydantic>=2.11,<3.0
+email-validator>=2.2,<3.0
+requests>=2.32,<3.0
+
+# Keep this exact version aligned with the checked-in joblib model.
+scikit-learn==1.9.1
+numpy>=2.0,<3.0
+scipy>=1.12,<2.0
+pandas>=2.2,<3.0
+joblib>=1.4,<2.0
+narwhals>=2.0.1
+threadpoolctl>=3.5.0

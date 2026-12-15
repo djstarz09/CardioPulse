@@ -1,169 +1,299 @@
-import base64
-import logging
 import os
-from functools import lru_cache
+import base64
+import binascii
+import logging
+import re
+import smtplib
+import ssl
+from email.message import EmailMessage
 from pathlib import Path
+from functools import lru_cache
 
 import joblib
 import pandas as pd
-import requests
-import sklearn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("pulsepath")
 
-app = FastAPI(title="PulsePath API", version="2.0.0")
+# --------------------------------------------------
+# APPLICATION CONFIGURATION
+# --------------------------------------------------
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
+logger = logging.getLogger("cardiopulse")
+
+app = FastAPI(
+    title="CardioPulse API",
+    description="Educational heart-disease risk prediction API.",
+    version="1.3.0",
+)
+
+
+def get_allowed_origins():
+    """Read comma-separated frontend origins from the environment."""
+    raw_origins = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    return [origin.strip().rstrip("/") for origin in raw_origins.split(",") if origin.strip()]
+
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-# The checked-in model was trained with scikit-learn 1.9.1.
-# The notebook writes sklearn_version into future model bundles.
-TRAINING_SKLEARN_VERSION = "1.9.1"
-API_DIR = Path(__file__).resolve().parent
-MODEL_PATH = API_DIR / "model_bundle.joblib"
-logger.info("Model path: %s", MODEL_PATH)
 
+# --------------------------------------------------
+# MODEL CONFIGURATION
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = BASE_DIR / "notebooks" / "models" / "best_stacking_classifier.joblib"
+EXPECTED_FEATURES = [
+    "age", "sex", "cp", "trestbps", "chol", "fbs", "restecg",
+    "thalachh", "exang", "oldpeak", "slope", "ca", "thal",
+]
+logger.info("CardioPulse model path: %s", MODEL_PATH)
+
+
+# --------------------------------------------------
+# MODEL LOADING
+# --------------------------------------------------
 
 @lru_cache(maxsize=1)
 def load_model_bundle():
+    """Load and validate the trained model bundle once per process."""
     if not MODEL_PATH.is_file():
         raise FileNotFoundError(
-            f"Model bundle is missing: {MODEL_PATH}. "
-            "Run the notebook export cell or restore api/model_bundle.joblib."
+            f"Model file not found: {MODEL_PATH}. Ensure "
+            "notebooks/models/best_stacking_classifier.joblib is included in deployment."
         )
 
-    logger.info("Loading PulsePath model...")
+    logger.info("Loading CardioPulse model...")
     bundle = joblib.load(MODEL_PATH)
 
     if not isinstance(bundle, dict):
         raise ValueError("Invalid model bundle: expected a dictionary.")
 
-    required = {"model", "threshold", "feature_names"}
-    missing = sorted(required.difference(bundle))
-    if missing:
-        raise ValueError(f"Model bundle is missing required keys: {missing}")
-
-    trained_version = str(
-        bundle.get("sklearn_version", TRAINING_SKLEARN_VERSION)
-    )
-    runtime_version = sklearn.__version__
-    if runtime_version != trained_version:
-        raise RuntimeError(
-            "scikit-learn version mismatch: model was trained with "
-            f"{trained_version}, but this environment has {runtime_version}. "
-            "Install the exact training version from requirements.txt."
-        )
+    required_keys = ["model", "threshold", "feature_names"]
+    missing_keys = [key for key in required_keys if key not in bundle]
+    if missing_keys:
+        raise ValueError(f"Model bundle is missing required keys: {missing_keys}")
 
     model = bundle["model"]
     feature_names = bundle["feature_names"]
-    if not hasattr(model, "predict_proba"):
-        raise ValueError("The saved model does not support predict_proba().")
-    if not isinstance(feature_names, list) or not feature_names:
-        raise ValueError("Invalid or empty feature_names in model bundle.")
 
-    logger.info("Model loaded: %s", bundle.get("model_name", "UCI classifier"))
-    logger.info("scikit-learn version: %s", runtime_version)
-    logger.info("Features: %s", feature_names)
+    if not hasattr(model, "predict_proba"):
+        raise ValueError("The loaded model does not support predict_proba().")
+    if not isinstance(feature_names, list) or not feature_names:
+        raise ValueError("Invalid feature_names in model bundle.")
+    if not hasattr(model, "classes_"):
+        raise ValueError("The loaded model does not expose classes_.")
+
+    # The training notebook may name maximum heart rate "thalach", while
+    # the frontend/API schema uses the equivalent field name "thalachh".
+    # Accept that single known alias and map it when building the model row.
+    feature_aliases = {"thalach": "thalachh"}
+    normalized_features = [feature_aliases.get(name, name) for name in feature_names]
+    if (
+        set(normalized_features) != set(EXPECTED_FEATURES)
+        or len(normalized_features) != len(EXPECTED_FEATURES)
+        or len(set(normalized_features)) != len(normalized_features)
+    ):
+        raise ValueError(
+            "Model feature_names do not match the API input schema. "
+            f"Expected {EXPECTED_FEATURES}; received {feature_names}."
+        )
+
+    try:
+        threshold = float(bundle["threshold"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Model threshold must be a number.") from exc
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("Model threshold must be between 0 and 1.")
+
+    logger.info("Model loaded successfully: %s", bundle.get("model_name", "UCI classifier"))
+    logger.info("Model features: %s", feature_names)
+    logger.info("Model threshold: %.4f", threshold)
     return bundle
 
 
+# --------------------------------------------------
+# REQUEST SCHEMAS
+# --------------------------------------------------
+
 class PredictionInput(BaseModel):
-    age: float = Field(..., ge=1, le=110)
-    sex: float = Field(..., ge=0, le=1)
-    cp: float = Field(..., ge=1, le=4)
-    trestbps: float = Field(..., ge=60, le=250)
-    chol: float = Field(..., ge=80, le=700)
-    fbs: float = Field(..., ge=0, le=1)
-    restecg: float = Field(..., ge=0, le=2)
-    # UI historically calls this thalachh; the UCI model feature is thalach.
-    thalachh: float = Field(..., ge=50, le=250)
-    exang: float = Field(..., ge=0, le=1)
-    oldpeak: float = Field(..., ge=0, le=10)
-    slope: float = Field(..., ge=1, le=3)
-    ca: float = Field(..., ge=0, le=3)
-    thal: float = Field(..., ge=3, le=7)
+    age: float = Field(ge=0, le=120)
+    sex: float = Field(ge=0, le=1)
+    cp: float = Field(ge=0, le=3)
+    trestbps: float = Field(gt=0, le=300)
+    chol: float = Field(gt=0, le=1000)
+    fbs: float = Field(ge=0, le=1)
+    restecg: float = Field(ge=0, le=2)
+    thalachh: float = Field(gt=0, le=300)
+    exang: float = Field(ge=0, le=1)
+    oldpeak: float = Field(ge=0, le=20)
+    slope: float = Field(ge=0, le=2)
+    ca: float = Field(ge=0, le=4)
+    thal: float = Field(ge=0, le=3)
 
 
 class EmailReportInput(BaseModel):
     to_email: EmailStr
-    subject: str = "Your PulsePath assessment report"
-    message: str = "Your requested educational assessment report is attached."
-    pdf_base64: str
-    filename: str = Field(default="PulsePath-assessment-report.pdf", max_length=120)
+    subject: str = Field(default="Your CardioPulse assessment report", max_length=200)
+    message: str = Field(
+        default="Your requested educational assessment report is attached.",
+        max_length=10000,
+    )
+    pdf_base64: str = Field(min_length=1)
+    filename: str = Field(default="CardioPulse-assessment-report.pdf", max_length=180)
 
+
+# --------------------------------------------------
+# SMTP CONFIGURATION
+# --------------------------------------------------
+
+def get_smtp_settings():
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+    port_value = os.getenv("SMTP_PORT", "587").strip()
+    username = os.getenv("SMTP_USERNAME", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "").strip()
+    from_email = os.getenv("SMTP_FROM", username).strip()
+
+    missing = []
+    if not host:
+        missing.append("SMTP_HOST")
+    if not username:
+        missing.append("SMTP_USERNAME")
+    if not password:
+        missing.append("SMTP_PASSWORD")
+    if not from_email:
+        missing.append("SMTP_FROM")
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured. Missing environment variables: " + ", ".join(missing),
+        )
+
+    try:
+        port = int(port_value)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="SMTP_PORT must be a valid integer.") from exc
+
+    if port not in (25, 465, 587, 2525):
+        raise HTTPException(
+            status_code=503,
+            detail="Unsupported SMTP port. Use 587 (STARTTLS) or 465 (SSL) for Gmail.",
+        )
+    return host, port, username, password, from_email
+
+
+def email_is_configured():
+    """Check whether required SMTP values exist without exposing their contents."""
+    username = os.getenv("SMTP_USERNAME", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "").strip()
+    from_email = os.getenv("SMTP_FROM", username).strip()
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+    try:
+        port_ok = int(os.getenv("SMTP_PORT", "587")) in (25, 465, 587, 2525)
+    except ValueError:
+        port_ok = False
+    return bool(host and username and password and from_email and port_ok)
+
+
+def clean_attachment_filename(filename: str) -> str:
+    """Remove path components and unsafe characters from the attachment name."""
+    cleaned = Path(filename or "CardioPulse-assessment-report.pdf").name
+    cleaned = re.sub(r"[\r\n\x00]", "", cleaned).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", cleaned)
+    if not cleaned:
+        cleaned = "CardioPulse-assessment-report.pdf"
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned += ".pdf"
+    return cleaned[:180]
+
+
+# --------------------------------------------------
+# ROOT AND HEALTH CHECK
+# --------------------------------------------------
 
 @app.get("/")
 def root():
     return {
-        "application": "PulsePath API",
+        "application": "CardioPulse API",
+        "version": app.version,
         "status": "running",
         "health_endpoint": "/api/health",
+        "docs_endpoint": "/docs",
     }
 
 
 @app.get("/api/health")
 def health():
+    result = {
+        "application": "CardioPulse API",
+        "status": "ok",
+        "model_available": False,
+        "model_loaded": False,
+        "email_configured": email_is_configured(),
+        "email_provider": "Gmail SMTP" if email_is_configured() else "SMTP not configured",
+        "cors_allowed_origins": get_allowed_origins(),
+    }
     try:
         bundle = load_model_bundle()
-        return {
-            "status": "ok",
+        result.update({
             "model_available": True,
             "model_loaded": True,
             "model_name": bundle.get("model_name", "UCI classifier"),
-            "training_sklearn_version": bundle.get(
-                "sklearn_version", TRAINING_SKLEARN_VERSION
-            ),
-            "runtime_sklearn_version": sklearn.__version__,
+            "model_threshold": float(bundle["threshold"]),
             "model_path": str(MODEL_PATH),
-        }
+        })
     except Exception as exc:
         logger.exception("Health check: model loading failed")
-        return {
-            "status": "ok",
-            "model_available": MODEL_PATH.is_file(),
-            "model_loaded": False,
+        result.update({
+            "status": "degraded",
             "model_error": str(exc),
-            "runtime_sklearn_version": sklearn.__version__,
             "model_path": str(MODEL_PATH),
-        }
+        })
+    return result
 
+
+# --------------------------------------------------
+# PREDICTION ENDPOINT
+# --------------------------------------------------
 
 @app.post("/api/predict")
 def predict(payload: PredictionInput):
     try:
         bundle = load_model_bundle()
         model = bundle["model"]
-        features = bundle["feature_names"]
-
+        threshold = float(bundle["threshold"])
+        feature_names = bundle["feature_names"]
         input_data = payload.model_dump()
-        # Match the normalized UCI column name used by the notebook.
-        if "thalach" in features:
-            input_data["thalach"] = input_data["thalachh"]
 
-        missing = [name for name in features if name not in input_data]
-        if missing:
-            raise ValueError(f"Missing model input features: {missing}")
+        # Map the API's "thalachh" field to the notebook's "thalach" name
+        # when that is what the saved model expects. Preserve training order.
+        feature_aliases = {"thalach": "thalachh"}
+        missing_features = [
+            name for name in feature_names
+            if feature_aliases.get(name, name) not in input_data
+        ]
+        if missing_features:
+            raise ValueError(f"Missing input features: {missing_features}")
 
-        row = pd.DataFrame(
-            [{name: input_data[name] for name in features}],
-            columns=features,
-        )
+        row = pd.DataFrame([{
+            name: input_data[feature_aliases.get(name, name)]
+            for name in feature_names
+        }])
         probabilities = model.predict_proba(row)
         classes = list(model.classes_)
         if 1 not in classes:
-            raise ValueError("Positive class 1 is not present in model.classes_.")
+            raise ValueError("Positive class (1) was not found in model classes_.")
 
-        probability = float(probabilities[0, classes.index(1)])
-        threshold = float(bundle.get("threshold", 0.5))
+        positive_index = classes.index(1)
+        probability = float(probabilities[0, positive_index])
         prediction = int(probability >= threshold)
 
         return {
@@ -177,78 +307,106 @@ def predict(payload: PredictionInput):
                 else "The model classified this input in the no-heart-disease class."
             ),
             "disclaimer": (
-                "Educational result only. This is not a diagnosis or a "
-                "substitute for medical care."
+                "Educational result only. This is not a diagnosis or a substitute for professional medical care."
             ),
         }
     except FileNotFoundError as exc:
         logger.exception("Prediction failed: model missing")
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        logger.exception("Prediction failed: model environment mismatch")
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Prediction failed")
-        raise HTTPException(
-            status_code=500, detail=f"Prediction failed: {str(exc)}"
-        ) from exc
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {str(exc)}") from exc
 
+
+# --------------------------------------------------
+# SEND PDF REPORT - GMAIL SMTP
+# --------------------------------------------------
 
 @app.post("/api/send-report")
 def send_report(payload: EmailReportInput):
-    api_key = os.getenv("RESEND_API_KEY")
-    from_email = os.getenv("REPORT_FROM_EMAIL")
-    if not api_key or not from_email:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Email delivery is not configured. Set RESEND_API_KEY "
-                "and REPORT_FROM_EMAIL in the server environment."
-            ),
-        )
+    """Validate a generated PDF and email it as an attachment via SMTP."""
+    host, port, username, password, from_email = get_smtp_settings()
 
-    attachment_name = Path(payload.filename).name
-    if not attachment_name.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Attachment filename must end in .pdf.")
+    # Accept raw base64 or a data URL such as data:application/pdf;base64,...
+    encoded_pdf = payload.pdf_base64.strip()
+    if encoded_pdf.startswith("data:"):
+        try:
+            encoded_pdf = encoded_pdf.split(",", 1)[1]
+        except IndexError as exc:
+            raise HTTPException(status_code=400, detail="Invalid PDF data URL.") from exc
 
     try:
-        pdf_bytes = base64.b64decode(payload.pdf_base64, validate=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Invalid PDF attachment.") from exc
+        pdf_bytes = base64.b64decode(encoded_pdf, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid PDF attachment encoding.") from exc
 
     if not pdf_bytes.startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="The attachment is not a valid PDF.")
+        raise HTTPException(status_code=400, detail="The attachment is not a valid PDF file.")
     if len(pdf_bytes) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="PDF must be smaller than 8 MB.")
+        raise HTTPException(status_code=413, detail="PDF attachment must be smaller than 8 MB.")
+
+    filename = clean_attachment_filename(payload.filename)
+    email = EmailMessage()
+    email["From"] = from_email
+    email["To"] = str(payload.to_email)
+    email["Subject"] = payload.subject.strip() or "Your CardioPulse assessment report"
+    email.set_content(payload.message.strip() or "Your CardioPulse educational assessment report is attached.")
+    email.add_attachment(
+        pdf_bytes,
+        maintype="application",
+        subtype="pdf",
+        filename=filename,
+    )
 
     try:
-        response = requests.post(
-            "https://api.resend.com/emails",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "from": from_email,
-                "to": [str(payload.to_email)],
-                "subject": payload.subject,
-                "text": payload.message,
-                "attachments": [{
-                    "filename": attachment_name,
-                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
-                }],
-            },
-            timeout=25,
-        )
-        if response.status_code >= 300:
-            logger.error("Resend API error: %s", response.text)
-            raise HTTPException(
-                status_code=502,
-                detail="Email provider could not send the report.",
-            )
-        return {"sent": True, "message": "Report email submitted successfully."}
-    except requests.RequestException as exc:
-        logger.exception("Email delivery failed")
+        if port == 465:
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, timeout=30, context=context) as server:
+                server.login(username, password)
+                server.send_message(email)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as server:
+                server.ehlo()
+                server.starttls(context=ssl.create_default_context())
+                server.ehlo()
+                server.login(username, password)
+                server.send_message(email)
+
+        logger.info("CardioPulse report email sent to %s", str(payload.to_email))
+        return {"sent": True, "message": "Report email sent successfully.", "filename": filename}
+
+    except smtplib.SMTPAuthenticationError as exc:
+        logger.exception("SMTP authentication failed")
         raise HTTPException(
-            status_code=502, detail="Could not connect to the email provider."
+            status_code=502,
+            detail=(
+                "Gmail rejected the SMTP login. Verify SMTP_USERNAME and use a valid "
+                "16-character Google App Password in SMTP_PASSWORD. Do not use your normal Gmail password."
+            ),
+        ) from exc
+    except smtplib.SMTPRecipientsRefused as exc:
+        logger.exception("SMTP recipient was refused")
+        raise HTTPException(
+            status_code=502,
+            detail="The email provider rejected the recipient address. Check the destination email and try again.",
+        ) from exc
+    except smtplib.SMTPException as exc:
+        logger.exception("SMTP server returned an error")
+        raise HTTPException(
+            status_code=502,
+            detail=f"The SMTP server could not send the report. SMTP error: {str(exc)[:300]}",
+        ) from exc
+    except (TimeoutError, OSError, ssl.SSLError) as exc:
+        logger.exception("Could not connect to SMTP server")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to the SMTP server. Check SMTP_HOST, SMTP_PORT, network access and Render logs.",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected email delivery failure")
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred while sending the report. Check the backend logs.",
         ) from exc

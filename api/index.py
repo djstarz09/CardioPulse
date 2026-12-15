@@ -3,9 +3,9 @@ import base64
 import binascii
 import logging
 import re
-import smtplib
-import ssl
-from email.message import EmailMessage
+import json
+import urllib.error
+import urllib.request
 from pathlib import Path
 from functools import lru_cache
 
@@ -15,7 +15,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 
-
+from dotenv import load_dotenv
+load_dotenv()
 # --------------------------------------------------
 # APPLICATION CONFIGURATION
 # --------------------------------------------------
@@ -55,6 +56,9 @@ EXPECTED_FEATURES = [
     "age", "sex", "cp", "trestbps", "chol", "fbs", "restecg",
     "thalachh", "exang", "oldpeak", "slope", "ca", "thal",
 ]
+# The frontend/API uses `thalachh`, while this trained model bundle uses
+# `thalach`. Translate names without changing the trained model's column order.
+MODEL_TO_API_FEATURE = {"thalach": "thalachh"}
 logger.info("CardioPulse model path: %s", MODEL_PATH)
 
 
@@ -92,19 +96,12 @@ def load_model_bundle():
     if not hasattr(model, "classes_"):
         raise ValueError("The loaded model does not expose classes_.")
 
-    # The training notebook may name maximum heart rate "thalach", while
-    # the frontend/API schema uses the equivalent field name "thalachh".
-    # Accept that single known alias and map it when building the model row.
-    feature_aliases = {"thalach": "thalachh"}
-    normalized_features = [feature_aliases.get(name, name) for name in feature_names]
-    if (
-        set(normalized_features) != set(EXPECTED_FEATURES)
-        or len(normalized_features) != len(EXPECTED_FEATURES)
-        or len(set(normalized_features)) != len(normalized_features)
-    ):
+    # Validate model columns against the API schema after applying known aliases.
+    normalized_features = [MODEL_TO_API_FEATURE.get(name, name) for name in feature_names]
+    if set(normalized_features) != set(EXPECTED_FEATURES) or len(normalized_features) != len(EXPECTED_FEATURES):
         raise ValueError(
             "Model feature_names do not match the API input schema. "
-            f"Expected {EXPECTED_FEATURES}; received {feature_names}."
+            f"Expected API features {EXPECTED_FEATURES}; received model features {feature_names}."
         )
 
     try:
@@ -152,55 +149,36 @@ class EmailReportInput(BaseModel):
 
 
 # --------------------------------------------------
-# SMTP CONFIGURATION
+# RESEND HTTPS API CONFIGURATION
 # --------------------------------------------------
 
-def get_smtp_settings():
-    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    port_value = os.getenv("SMTP_PORT", "587").strip()
-    username = os.getenv("SMTP_USERNAME", "").strip()
-    password = os.getenv("SMTP_PASSWORD", "").strip()
-    from_email = os.getenv("SMTP_FROM", username).strip()
+RESEND_API_URL = "https://api.resend.com/emails"
 
-    missing = []
-    if not host:
-        missing.append("SMTP_HOST")
-    if not username:
-        missing.append("SMTP_USERNAME")
-    if not password:
-        missing.append("SMTP_PASSWORD")
+
+def get_resend_settings():
+    """Read the Resend API key and sender address from the environment."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("RESEND_FROM", "CardioPulse <onboarding@resend.dev>").strip()
+
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured. Set RESEND_API_KEY in the backend environment.",
+        )
     if not from_email:
-        missing.append("SMTP_FROM")
-    if missing:
         raise HTTPException(
             status_code=503,
-            detail="Email delivery is not configured. Missing environment variables: " + ", ".join(missing),
+            detail="Email delivery is not configured. Set RESEND_FROM in the backend environment.",
         )
-
-    try:
-        port = int(port_value)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail="SMTP_PORT must be a valid integer.") from exc
-
-    if port not in (25, 465, 587, 2525):
-        raise HTTPException(
-            status_code=503,
-            detail="Unsupported SMTP port. Use 587 (STARTTLS) or 465 (SSL) for Gmail.",
-        )
-    return host, port, username, password, from_email
+    return api_key, from_email
 
 
 def email_is_configured():
-    """Check whether required SMTP values exist without exposing their contents."""
-    username = os.getenv("SMTP_USERNAME", "").strip()
-    password = os.getenv("SMTP_PASSWORD", "").strip()
-    from_email = os.getenv("SMTP_FROM", username).strip()
-    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    try:
-        port_ok = int(os.getenv("SMTP_PORT", "587")) in (25, 465, 587, 2525)
-    except ValueError:
-        port_ok = False
-    return bool(host and username and password and from_email and port_ok)
+    """Check whether Resend credentials exist without exposing their contents."""
+    return bool(
+        os.getenv("RESEND_API_KEY", "").strip()
+        and os.getenv("RESEND_FROM", "CardioPulse <onboarding@resend.dev>").strip()
+    )
 
 
 def clean_attachment_filename(filename: str) -> str:
@@ -238,7 +216,7 @@ def health():
         "model_available": False,
         "model_loaded": False,
         "email_configured": email_is_configured(),
-        "email_provider": "Gmail SMTP" if email_is_configured() else "SMTP not configured",
+        "email_provider": "Resend HTTPS API" if email_is_configured() else "Resend not configured",
         "cors_allowed_origins": get_allowed_origins(),
     }
     try:
@@ -273,20 +251,20 @@ def predict(payload: PredictionInput):
         feature_names = bundle["feature_names"]
         input_data = payload.model_dump()
 
-        # Map the API's "thalachh" field to the notebook's "thalach" name
-        # when that is what the saved model expects. Preserve training order.
-        feature_aliases = {"thalach": "thalachh"}
-        missing_features = [
-            name for name in feature_names
-            if feature_aliases.get(name, name) not in input_data
-        ]
+        # Map model feature names to the corresponding API request names.
+        # The model's original feature order is preserved exactly.
+        model_row = {}
+        missing_features = []
+        for model_feature in feature_names:
+            api_feature = MODEL_TO_API_FEATURE.get(model_feature, model_feature)
+            if api_feature not in input_data:
+                missing_features.append(api_feature)
+            else:
+                model_row[model_feature] = input_data[api_feature]
         if missing_features:
             raise ValueError(f"Missing input features: {missing_features}")
 
-        row = pd.DataFrame([{
-            name: input_data[feature_aliases.get(name, name)]
-            for name in feature_names
-        }])
+        row = pd.DataFrame([model_row], columns=feature_names)
         probabilities = model.predict_proba(row)
         classes = list(model.classes_)
         if 1 not in classes:
@@ -321,13 +299,13 @@ def predict(payload: PredictionInput):
 
 
 # --------------------------------------------------
-# SEND PDF REPORT - GMAIL SMTP
+# SEND PDF REPORT - RESEND HTTPS API
 # --------------------------------------------------
 
 @app.post("/api/send-report")
 def send_report(payload: EmailReportInput):
-    """Validate a generated PDF and email it as an attachment via SMTP."""
-    host, port, username, password, from_email = get_smtp_settings()
+    """Validate a generated PDF and send it as an attachment via Resend HTTPS API."""
+    api_key, from_email = get_resend_settings()
 
     # Accept raw base64 or a data URL such as data:application/pdf;base64,...
     encoded_pdf = payload.pdf_base64.strip()
@@ -344,69 +322,96 @@ def send_report(payload: EmailReportInput):
 
     if not pdf_bytes.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="The attachment is not a valid PDF file.")
-    if len(pdf_bytes) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="PDF attachment must be smaller than 8 MB.")
+    if len(pdf_bytes) > 4 * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail="PDF must be smaller than 4 MB for reliable inline email delivery.",
+        )
 
     filename = clean_attachment_filename(payload.filename)
-    email = EmailMessage()
-    email["From"] = from_email
-    email["To"] = str(payload.to_email)
-    email["Subject"] = payload.subject.strip() or "Your CardioPulse assessment report"
-    email.set_content(payload.message.strip() or "Your CardioPulse educational assessment report is attached.")
-    email.add_attachment(
-        pdf_bytes,
-        maintype="application",
-        subtype="pdf",
-        filename=filename,
+    request_body = {
+        "from": from_email,
+        "to": [str(payload.to_email)],
+        "subject": payload.subject.strip() or "Your CardioPulse assessment report",
+        "text": payload.message.strip() or "Your CardioPulse educational assessment report is attached.",
+        "attachments": [
+            {
+                "filename": filename,
+                "content": encoded_pdf,
+                "content_type": "application/pdf",
+            }
+        ],
+    }
+
+    request = urllib.request.Request(
+        RESEND_API_URL,
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Identify this backend clearly to Cloudflare's browser-signature
+            # protection instead of using urllib's default Python-urllib value.
+            "User-Agent": "CardioPulse/1.3 (https://cardio-pulse-two.vercel.app; email delivery)",
+        },
+        method="POST",
     )
 
     try:
-        if port == 465:
-            context = ssl.create_default_context()
-            with smtplib.SMTP_SSL(host, port, timeout=30, context=context) as server:
-                server.login(username, password)
-                server.send_message(email)
-        else:
-            with smtplib.SMTP(host, port, timeout=30) as server:
-                server.ehlo()
-                server.starttls(context=ssl.create_default_context())
-                server.ehlo()
-                server.login(username, password)
-                server.send_message(email)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response_text = response.read().decode("utf-8", errors="replace")
+            response_data = json.loads(response_text) if response_text else {}
 
-        logger.info("CardioPulse report email sent to %s", str(payload.to_email))
-        return {"sent": True, "message": "Report email sent successfully.", "filename": filename}
+        email_id = response_data.get("id") if isinstance(response_data, dict) else None
+        if not email_id:
+            logger.error("Resend API returned an unexpected success response: %s", response_text[:1000])
+            raise HTTPException(
+                status_code=502,
+                detail="The email provider returned an unexpected response. Check the backend logs.",
+            )
 
-    except smtplib.SMTPAuthenticationError as exc:
-        logger.exception("SMTP authentication failed")
+        logger.info("CardioPulse report accepted by Resend. Email ID: %s", email_id)
+        return {
+            "sent": True,
+            "message": "Report accepted by the email provider.",
+            "email_id": email_id,
+            "filename": filename,
+        }
+
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("Resend API error (HTTP %s): %s", exc.code, error_body[:2000])
+        try:
+            provider_error = json.loads(error_body)
+            detail = provider_error.get("message") or provider_error.get("name") or error_body
+        except json.JSONDecodeError:
+            detail = error_body or str(exc)
         raise HTTPException(
             status_code=502,
-            detail=(
-                "Gmail rejected the SMTP login. Verify SMTP_USERNAME and use a valid "
-                "16-character Google App Password in SMTP_PASSWORD. Do not use your normal Gmail password."
-            ),
+            detail=f"Email provider rejected the request (HTTP {exc.code}): {str(detail)[:700]}",
         ) from exc
-    except smtplib.SMTPRecipientsRefused as exc:
-        logger.exception("SMTP recipient was refused")
+
+    except urllib.error.URLError as exc:
+        logger.exception("Could not connect to Resend HTTPS API")
         raise HTTPException(
             status_code=502,
-            detail="The email provider rejected the recipient address. Check the destination email and try again.",
+            detail="Could not connect to the email provider over HTTPS. Check backend network access and logs.",
         ) from exc
-    except smtplib.SMTPException as exc:
-        logger.exception("SMTP server returned an error")
+
+    except TimeoutError as exc:
+        logger.exception("Resend API request timed out")
         raise HTTPException(
-            status_code=502,
-            detail=f"The SMTP server could not send the report. SMTP error: {str(exc)[:300]}",
+            status_code=504,
+            detail="The email provider request timed out. Please try again.",
         ) from exc
-    except (TimeoutError, OSError, ssl.SSLError) as exc:
-        logger.exception("Could not connect to SMTP server")
-        raise HTTPException(
-            status_code=502,
-            detail="Could not connect to the SMTP server. Check SMTP_HOST, SMTP_PORT, network access and Render logs.",
-        ) from exc
+
+    except HTTPException:
+        raise
+
     except Exception as exc:
-        logger.exception("Unexpected email delivery failure")
+        logger.exception("Unexpected Resend email delivery failure")
         raise HTTPException(
             status_code=500,
             detail="An unexpected error occurred while sending the report. Check the backend logs.",
         ) from exc
+
